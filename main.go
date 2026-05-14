@@ -9,7 +9,47 @@ import (
 	"os/signal"
 	"syscall"
 	"time"
+
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+type searchArgs struct {
+	Query string `json:"query" jsonschema:"the natural-language query to search for"`
+	TopK  int    `json:"top_k,omitempty" jsonschema:"maximum number of results to return (default 10)"`
+}
+
+type searchHit struct {
+	ID    string  `json:"id"`
+	Score float64 `json:"score"`
+	Text  string  `json:"text"`
+}
+
+type searchResult struct {
+	Hits []searchHit `json:"hits"`
+}
+
+func handleSearch(_ context.Context, _ *mcp.CallToolRequest, args searchArgs) (*mcp.CallToolResult, searchResult, error) {
+	out := searchResult{
+		Hits: []searchHit{
+			{ID: "stub-1", Score: 0.0, Text: "stub result for query: " + args.Query},
+		},
+	}
+	return nil, out, nil
+}
+
+func newMCPServer() *mcp.Server {
+	srv := mcp.NewServer(&mcp.Implementation{
+		Name:    "semantic-search",
+		Version: "0.0.1",
+	}, nil)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name:        "search",
+		Description: "Semantic search over the indexed corpus. Returns the top-k most relevant chunks for the query.",
+	}, handleSearch)
+
+	return srv
+}
 
 func main() {
 	addr := os.Getenv("HTTP_ADDR")
@@ -17,15 +57,13 @@ func main() {
 		addr = ":8080"
 	}
 
+	mcpServer := newMCPServer()
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		return mcpServer
+	}, nil)
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		_, _ = w.Write([]byte("hello, world\n"))
-	})
-	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("ok\n"))
-	})
+	mux.Handle("/mcp", mcpHandler)
 
 	srv := &http.Server{
 		Addr:              addr,

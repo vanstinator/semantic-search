@@ -1,7 +1,13 @@
 {
   "permissions": {
     "allow": [
-      "Bash(go version *)"
+      "Bash(go version *)",
+      "WebFetch(domain:raw.githubusercontent.com)",
+      "Bash(go list *)",
+      "Bash(go get *)",
+      "Bash(go mod *)",
+      "Bash(go build *)",
+      "Bash(go vet *)"
     ]
   }
 }
