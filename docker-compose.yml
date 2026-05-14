@@ -21,6 +21,8 @@ services:
       HTTP_ADDR: ":8080"
       DATABASE_URL: "postgres://app:app@db:5432/app?sslmode=disable"
       VOYAGE_API_KEY: "${VOYAGE_API_KEY}"
+    volumes:
+      - "${HOME}:${HOME}:ro"
     ports:
       - "3333:8080"
     depends_on:
