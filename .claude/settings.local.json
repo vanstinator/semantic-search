@@ -9,7 +9,8 @@
       "Bash(go build *)",
       "Bash(go vet *)",
       "Bash(docker compose *)",
-      "Bash(go doc *)"
+      "Bash(go doc *)",
+      "Bash(git checkout *)"
     ]
   }
 }

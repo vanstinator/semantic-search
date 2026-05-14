@@ -10,7 +10,6 @@ import (
 	"strings"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 type migration struct {
@@ -19,21 +18,31 @@ type migration struct {
 	sql     string
 }
 
-// Migrate applies any pending migrations from migrationsFS. Files must be
-// named like "0001_init.sql" — the leading integer is the version and the
-// remainder is the human-readable name.
-func Migrate(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS) error {
-	if _, err := pool.Exec(ctx, `
+// Migrate applies any pending migrations from migrationsFS using a single
+// short-lived connection. We connect with pgx.Connect directly (not pgxpool)
+// because the pgvector codec on the app pool requires the extension to be
+// installed first — migrations run before the app pool exists.
+//
+// Files must be named like "0001_init.sql"; the leading integer is the
+// version and the remainder is the human-readable name.
+func Migrate(ctx context.Context, databaseURL string, migrationsFS fs.FS) error {
+	conn, err := pgx.Connect(ctx, databaseURL)
+	if err != nil {
+		return fmt.Errorf("migrate: connect: %w", err)
+	}
+	defer conn.Close(ctx)
+
+	if _, err := conn.Exec(ctx, `
 		CREATE TABLE IF NOT EXISTS schema_migrations (
 			version    BIGINT PRIMARY KEY,
 			name       TEXT NOT NULL,
 			applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 		)
 	`); err != nil {
-		return fmt.Errorf("create schema_migrations: %w", err)
+		return fmt.Errorf("migrate: create schema_migrations: %w", err)
 	}
 
-	applied, err := appliedVersions(ctx, pool)
+	applied, err := appliedVersions(ctx, conn)
 	if err != nil {
 		return err
 	}
@@ -47,8 +56,8 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS) error 
 		if applied[m.version] {
 			continue
 		}
-		if err := apply(ctx, pool, m); err != nil {
-			return fmt.Errorf("apply migration %d (%s): %w", m.version, m.name, err)
+		if err := apply(ctx, conn, m); err != nil {
+			return fmt.Errorf("migrate: apply %d (%s): %w", m.version, m.name, err)
 		}
 		log.Printf("applied migration %d (%s)", m.version, m.name)
 	}
@@ -56,10 +65,10 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, migrationsFS fs.FS) error 
 	return nil
 }
 
-func appliedVersions(ctx context.Context, pool *pgxpool.Pool) (map[int64]bool, error) {
-	rows, err := pool.Query(ctx, `SELECT version FROM schema_migrations`)
+func appliedVersions(ctx context.Context, conn *pgx.Conn) (map[int64]bool, error) {
+	rows, err := conn.Query(ctx, `SELECT version FROM schema_migrations`)
 	if err != nil {
-		return nil, fmt.Errorf("query schema_migrations: %w", err)
+		return nil, fmt.Errorf("migrate: query schema_migrations: %w", err)
 	}
 	defer rows.Close()
 
@@ -77,7 +86,7 @@ func appliedVersions(ctx context.Context, pool *pgxpool.Pool) (map[int64]bool, e
 func loadMigrations(migrationsFS fs.FS) ([]migration, error) {
 	entries, err := fs.ReadDir(migrationsFS, ".")
 	if err != nil {
-		return nil, fmt.Errorf("read migrations dir: %w", err)
+		return nil, fmt.Errorf("migrate: read migrations dir: %w", err)
 	}
 
 	var out []migration
@@ -87,11 +96,11 @@ func loadMigrations(migrationsFS fs.FS) ([]migration, error) {
 		}
 		version, name, ok := parseMigrationFilename(e.Name())
 		if !ok {
-			return nil, fmt.Errorf("invalid migration filename: %s (expected NNNN_name.sql)", e.Name())
+			return nil, fmt.Errorf("migrate: invalid filename %s (expected NNNN_name.sql)", e.Name())
 		}
 		body, err := fs.ReadFile(migrationsFS, e.Name())
 		if err != nil {
-			return nil, fmt.Errorf("read %s: %w", e.Name(), err)
+			return nil, fmt.Errorf("migrate: read %s: %w", e.Name(), err)
 		}
 		out = append(out, migration{version: version, name: name, sql: string(body)})
 	}
@@ -113,8 +122,8 @@ func parseMigrationFilename(name string) (int64, string, bool) {
 	return v, base[idx+1:], true
 }
 
-func apply(ctx context.Context, pool *pgxpool.Pool, m migration) error {
-	return pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
+func apply(ctx context.Context, conn *pgx.Conn, m migration) error {
+	return pgx.BeginFunc(ctx, conn, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, m.sql); err != nil {
 			return err
 		}

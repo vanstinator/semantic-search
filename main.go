@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"errors"
+	"fmt"
 	"io/fs"
 	"log"
 	"net/http"
@@ -12,7 +13,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/vanstinator/semantic-search/internal/db"
@@ -23,31 +23,84 @@ import (
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
 
+// --- MCP tool: index_codebase ---
+
+type indexArgs struct {
+	ProjectRoot string `json:"project_root" jsonschema:"absolute filesystem path to the project's root directory; this path is the primary key under which the index is stored — pass the same value to search"`
+}
+
+type indexResult struct {
+	ProjectRoot   string `json:"project_root"`
+	FilesScanned  int    `json:"files_scanned"`
+	FilesChanged  int    `json:"files_changed"`
+	FilesSkipped  int    `json:"files_skipped"`
+	FilesDeleted  int    `json:"files_deleted"`
+	ChunksWritten int    `json:"chunks_written"`
+}
+
+// --- MCP tool: search ---
+
 type searchArgs struct {
-	Query string `json:"query" jsonschema:"the natural-language query to search for"`
-	TopK  int    `json:"top_k,omitempty" jsonschema:"maximum number of results to return (default 10)"`
+	ProjectRoot string `json:"project_root" jsonschema:"absolute filesystem path to the project's root directory; must match the value previously passed to index_codebase"`
+	Query       string `json:"query" jsonschema:"the natural-language query to search for"`
+	TopK        int    `json:"top_k,omitempty" jsonschema:"maximum number of results to return (default 10)"`
 }
 
 type searchHit struct {
-	ID    string  `json:"id"`
-	Score float64 `json:"score"`
-	Text  string  `json:"text"`
+	FilePath  string  `json:"file_path"`
+	Language  string  `json:"language"`
+	Kind      string  `json:"kind"`
+	Symbol    string  `json:"symbol,omitempty"`
+	StartLine int     `json:"start_line"`
+	EndLine   int     `json:"end_line"`
+	Score     float64 `json:"score"`
+	Content   string  `json:"content"`
 }
 
 type searchResult struct {
-	Hits []searchHit `json:"hits"`
+	ProjectRoot string      `json:"project_root"`
+	Hits        []searchHit `json:"hits"`
 }
 
 type server struct {
-	pool     *pgxpool.Pool
-	embedder indexer.Embedder
+	indexer *indexer.Indexer
 }
 
-func (s *server) handleSearch(_ context.Context, _ *mcp.CallToolRequest, args searchArgs) (*mcp.CallToolResult, searchResult, error) {
-	out := searchResult{
-		Hits: []searchHit{
-			{ID: "stub-1", Score: 0.0, Text: "stub result for query: " + args.Query},
-		},
+func (s *server) handleIndex(ctx context.Context, _ *mcp.CallToolRequest, args indexArgs) (*mcp.CallToolResult, indexResult, error) {
+	r, err := s.indexer.Index(ctx, args.ProjectRoot)
+	if err != nil {
+		return nil, indexResult{}, err
+	}
+	return nil, indexResult{
+		ProjectRoot:   r.ProjectRoot,
+		FilesScanned:  r.FilesScanned,
+		FilesChanged:  r.FilesChanged,
+		FilesSkipped:  r.FilesSkipped,
+		FilesDeleted:  r.FilesDeleted,
+		ChunksWritten: r.ChunksWritten,
+	}, nil
+}
+
+func (s *server) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, args searchArgs) (*mcp.CallToolResult, searchResult, error) {
+	if args.Query == "" {
+		return nil, searchResult{}, fmt.Errorf("query is required")
+	}
+	hits, err := s.indexer.Search(ctx, args.ProjectRoot, args.Query, args.TopK)
+	if err != nil {
+		return nil, searchResult{}, err
+	}
+	out := searchResult{ProjectRoot: args.ProjectRoot, Hits: make([]searchHit, 0, len(hits))}
+	for _, h := range hits {
+		out.Hits = append(out.Hits, searchHit{
+			FilePath:  h.FilePath,
+			Language:  h.Language,
+			Kind:      h.Kind,
+			Symbol:    h.Symbol,
+			StartLine: h.StartLine,
+			EndLine:   h.EndLine,
+			Score:     h.Score,
+			Content:   h.Content,
+		})
 	}
 	return nil, out, nil
 }
@@ -59,8 +112,23 @@ func (s *server) newMCPServer() *mcp.Server {
 	}, nil)
 
 	mcp.AddTool(srv, &mcp.Tool{
-		Name:        "search",
-		Description: "Semantic search over the indexed corpus. Returns the top-k most relevant chunks for the query.",
+		Name: "index_codebase",
+		Description: "Index a codebase for semantic search. " +
+			"Pass the absolute path to the project's root directory as `project_root`. " +
+			"Files are enumerated via `git ls-files` (so .gitignore is respected), " +
+			"chunked along AST boundaries for known code languages or line windows for text, " +
+			"embedded with voyage-code-3, and stored in Postgres. Subsequent calls re-index " +
+			"only files whose sha256 has changed; files removed from disk are dropped from the index. " +
+			"The `project_root` you pass here is the key used for retrieval — pass the same value to `search`.",
+	}, s.handleIndex)
+
+	mcp.AddTool(srv, &mcp.Tool{
+		Name: "search",
+		Description: "Semantic search over a previously indexed codebase. " +
+			"Always pass `project_root` (the absolute path you used with `index_codebase`) " +
+			"so the search is scoped to the right project. Returns the top-k most relevant chunks " +
+			"by cosine similarity to the query embedding. Use natural-language descriptions of intent " +
+			"rather than literal identifiers for best results.",
 	}, s.handleSearch)
 
 	return srv
@@ -83,26 +151,26 @@ func main() {
 		log.Fatal("VOYAGE_API_KEY is required")
 	}
 
+	migrations, err := fs.Sub(migrationsFS, "migrations")
+	if err != nil {
+		log.Fatalf("migrations sub-fs: %v", err)
+	}
+	if err := db.Migrate(ctx, databaseURL, migrations); err != nil {
+		log.Fatalf("migrate: %v", err)
+	}
+
 	pool, err := db.Connect(ctx, databaseURL)
 	if err != nil {
 		log.Fatalf("db connect: %v", err)
 	}
 	defer pool.Close()
 
-	migrations, err := fs.Sub(migrationsFS, "migrations")
-	if err != nil {
-		log.Fatalf("migrations sub-fs: %v", err)
-	}
-	if err := db.Migrate(ctx, pool, migrations); err != nil {
-		log.Fatalf("migrate: %v", err)
-	}
-
 	embedder, err := voyage.New(voyageKey)
 	if err != nil {
 		log.Fatalf("voyage client: %v", err)
 	}
 
-	srv := &server{pool: pool, embedder: embedder}
+	srv := &server{indexer: indexer.New(pool, embedder)}
 	mcpServer := srv.newMCPServer()
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return mcpServer
