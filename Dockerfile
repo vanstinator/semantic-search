@@ -5,19 +5,11 @@ RUN go mod download
 COPY . .
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/server .
 
-FROM postgres:16-alpine
-
-ENV POSTGRES_USER=app \
-    POSTGRES_PASSWORD=app \
-    POSTGRES_DB=app \
-    PGDATA=/var/lib/postgresql/data \
-    HTTP_ADDR=:8080
-
+FROM alpine:3.20
+RUN apk add --no-cache ca-certificates
 COPY --from=builder /out/server /usr/local/bin/server
-COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
-RUN chmod +x /usr/local/bin/entrypoint.sh
 
-VOLUME ["/var/lib/postgresql/data"]
-EXPOSE 8080 5432
+ENV HTTP_ADDR=:8080
+EXPOSE 8080
 
-ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/server"]
