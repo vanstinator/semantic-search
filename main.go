@@ -66,12 +66,20 @@ type server struct {
 	indexer *indexer.Indexer
 }
 
+// structuredOnly returns a CallToolResult whose Content slice is non-nil but
+// empty. The SDK only auto-fills Content with a JSON dump of the structured
+// result when Content == nil; setting it explicitly suppresses that duplicate
+// while leaving StructuredContent for modern clients to read.
+func structuredOnly() *mcp.CallToolResult {
+	return &mcp.CallToolResult{Content: []mcp.Content{}}
+}
+
 func (s *server) handleIndex(ctx context.Context, _ *mcp.CallToolRequest, args indexArgs) (*mcp.CallToolResult, indexResult, error) {
 	r, err := s.indexer.Index(ctx, args.ProjectRoot)
 	if err != nil {
 		return nil, indexResult{}, err
 	}
-	return nil, indexResult{
+	return structuredOnly(), indexResult{
 		ProjectRoot:   r.ProjectRoot,
 		FilesScanned:  r.FilesScanned,
 		FilesChanged:  r.FilesChanged,
@@ -102,7 +110,7 @@ func (s *server) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, args 
 			Content:   h.Content,
 		})
 	}
-	return nil, out, nil
+	return structuredOnly(), out, nil
 }
 
 func (s *server) newMCPServer() *mcp.Server {
@@ -123,7 +131,7 @@ func (s *server) newMCPServer() *mcp.Server {
 	}, s.handleIndex)
 
 	mcp.AddTool(srv, &mcp.Tool{
-		Name: "search",
+		Name: "code_search",
 		Description: "Semantic search over a previously indexed codebase. " +
 			"Always pass `project_root` (the absolute path you used with `index_codebase`) " +
 			"so the search is scoped to the right project. Returns the top-k most relevant chunks " +
