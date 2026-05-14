@@ -1,0 +1,190 @@
+package chunker
+
+import (
+	"fmt"
+
+	tree_sitter "github.com/tree-sitter/go-tree-sitter"
+	tsgo "github.com/tree-sitter/tree-sitter-go/bindings/go"
+	tsjs "github.com/tree-sitter/tree-sitter-javascript/bindings/go"
+	tspy "github.com/tree-sitter/tree-sitter-python/bindings/go"
+	tsts "github.com/tree-sitter/tree-sitter-typescript/bindings/go"
+)
+
+// langSpec wires a tree-sitter language to a per-language extractor that
+// decides which top-level nodes become chunks and what their symbol is.
+type langSpec struct {
+	language *tree_sitter.Language
+	// extract inspects a top-level node and returns (kind, symbol, true) if it
+	// should become a chunk. It may recurse for wrappers like
+	// export_statement / decorated_definition.
+	extract func(node *tree_sitter.Node, content []byte) (kind, symbol string, ok bool)
+}
+
+var codeLanguages = map[string]langSpec{
+	"go":         {language: tree_sitter.NewLanguage(tsgo.Language()), extract: extractGo},
+	"javascript": {language: tree_sitter.NewLanguage(tsjs.Language()), extract: extractJSLike},
+	"jsx":        {language: tree_sitter.NewLanguage(tsjs.Language()), extract: extractJSLike},
+	"typescript": {language: tree_sitter.NewLanguage(tsts.LanguageTypescript()), extract: extractTSLike},
+	"tsx":        {language: tree_sitter.NewLanguage(tsts.LanguageTSX()), extract: extractTSLike},
+	"python":     {language: tree_sitter.NewLanguage(tspy.Language()), extract: extractPython},
+}
+
+func chunkAST(spec langSpec, content []byte) ([]Chunk, error) {
+	parser := tree_sitter.NewParser()
+	defer parser.Close()
+	if err := parser.SetLanguage(spec.language); err != nil {
+		return nil, fmt.Errorf("chunker: set language: %w", err)
+	}
+
+	tree := parser.Parse(content, nil)
+	if tree == nil {
+		return nil, fmt.Errorf("chunker: parse returned nil tree")
+	}
+	defer tree.Close()
+
+	root := tree.RootNode()
+	if root == nil {
+		return nil, nil
+	}
+
+	var chunks []Chunk
+	count := root.NamedChildCount()
+	for i := uint(0); i < count; i++ {
+		child := root.NamedChild(i)
+		if child == nil {
+			continue
+		}
+		kind, symbol, ok := spec.extract(child, content)
+		if !ok {
+			continue
+		}
+		chunks = append(chunks, makeChunk(child, content, kind, symbol))
+	}
+	return chunks, nil
+}
+
+func makeChunk(n *tree_sitter.Node, content []byte, kind, symbol string) Chunk {
+	startByte, endByte := n.ByteRange()
+	startPos := n.StartPosition()
+	endPos := n.EndPosition()
+	// tree-sitter reports zero-indexed rows; convert to 1-indexed for display.
+	startLine := int(startPos.Row) + 1
+	endLine := int(endPos.Row) + 1
+	if endPos.Column == 0 && endLine > startLine {
+		// EndPosition points at the byte AFTER the node — when the node ends
+		// at a newline that puts us on the next line at column 0. Walk back
+		// one line so the displayed range matches the human-visible content.
+		endLine--
+	}
+	return Chunk{
+		Kind:      kind,
+		Symbol:    symbol,
+		StartByte: int(startByte),
+		EndByte:   int(endByte),
+		StartLine: startLine,
+		EndLine:   endLine,
+		Content:   string(content[startByte:endByte]),
+	}
+}
+
+func nodeText(n *tree_sitter.Node, content []byte) string {
+	if n == nil {
+		return ""
+	}
+	start, end := n.ByteRange()
+	if int(end) > len(content) {
+		return ""
+	}
+	return string(content[start:end])
+}
+
+// --- per-language extractors ---
+
+func extractGo(n *tree_sitter.Node, content []byte) (string, string, bool) {
+	switch n.Kind() {
+	case "function_declaration":
+		return "function", nodeText(n.ChildByFieldName("name"), content), true
+	case "method_declaration":
+		return "method", nodeText(n.ChildByFieldName("name"), content), true
+	case "type_declaration":
+		// Most type_declarations contain a single type_spec; grab its name.
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			spec := n.NamedChild(i)
+			if spec != nil && spec.Kind() == "type_spec" {
+				return "type", nodeText(spec.ChildByFieldName("name"), content), true
+			}
+		}
+		return "type", "", true
+	}
+	return "", "", false
+}
+
+func extractPython(n *tree_sitter.Node, content []byte) (string, string, bool) {
+	switch n.Kind() {
+	case "function_definition":
+		return "function", nodeText(n.ChildByFieldName("name"), content), true
+	case "class_definition":
+		return "class", nodeText(n.ChildByFieldName("name"), content), true
+	case "decorated_definition":
+		def := n.ChildByFieldName("definition")
+		if def == nil {
+			return "", "", false
+		}
+		switch def.Kind() {
+		case "function_definition":
+			return "function", nodeText(def.ChildByFieldName("name"), content), true
+		case "class_definition":
+			return "class", nodeText(def.ChildByFieldName("name"), content), true
+		}
+	}
+	return "", "", false
+}
+
+func extractJSLike(n *tree_sitter.Node, content []byte) (string, string, bool) {
+	switch n.Kind() {
+	case "function_declaration", "generator_function_declaration":
+		return "function", nodeText(n.ChildByFieldName("name"), content), true
+	case "class_declaration":
+		return "class", nodeText(n.ChildByFieldName("name"), content), true
+	case "export_statement":
+		// `export function foo()`, `export class Foo`, `export const foo = ...`
+		decl := n.ChildByFieldName("declaration")
+		if decl == nil {
+			return "", "", false
+		}
+		return extractJSLike(decl, content)
+	case "lexical_declaration", "variable_declaration":
+		// `const foo = () => {}` / `let foo = function() {}`
+		for i := uint(0); i < n.NamedChildCount(); i++ {
+			decl := n.NamedChild(i)
+			if decl == nil || decl.Kind() != "variable_declarator" {
+				continue
+			}
+			value := decl.ChildByFieldName("value")
+			if value == nil {
+				continue
+			}
+			switch value.Kind() {
+			case "arrow_function", "function_expression":
+				return "function", nodeText(decl.ChildByFieldName("name"), content), true
+			case "class":
+				return "class", nodeText(decl.ChildByFieldName("name"), content), true
+			}
+		}
+	}
+	return "", "", false
+}
+
+func extractTSLike(n *tree_sitter.Node, content []byte) (string, string, bool) {
+	switch n.Kind() {
+	case "interface_declaration":
+		return "interface", nodeText(n.ChildByFieldName("name"), content), true
+	case "type_alias_declaration":
+		return "type", nodeText(n.ChildByFieldName("name"), content), true
+	case "enum_declaration":
+		return "enum", nodeText(n.ChildByFieldName("name"), content), true
+	case "abstract_class_declaration":
+		return "class", nodeText(n.ChildByFieldName("name"), content), true
+	}
+	return extractJSLike(n, content)
+}
