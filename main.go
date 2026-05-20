@@ -49,7 +49,7 @@ type indexResult struct {
 
 type searchArgs struct {
 	ProjectRoot string `json:"project_root" jsonschema:"Absolute filesystem path to the codebase to search. Must be the same path you previously passed to index_codebase."`
-	Query       string `json:"query" jsonschema:"A natural-language description of the code you are looking for, e.g. 'where retry logic is applied to HTTP requests'. Describe intent rather than passing a bare identifier."`
+	Query       string `json:"query" jsonschema:"REQUIRED natural-language description of what the code does, phrased as a sentence or phrase about behavior or intent, e.g. 'where retry logic is applied to HTTP requests'. This is a semantic search, not grep: never pass bare identifiers, symbol names, file names, or keyword fragments — always describe the code the way you would explain it to another engineer."`
 	TopK        int    `json:"top_k,omitempty" jsonschema:"Maximum number of results to return. Optional; defaults to 10. Increase it for broad exploration, lower it when you want only the closest match."`
 }
 
@@ -185,9 +185,13 @@ func (s *server) newMCPServer() *mcp.Server {
 			"or symbol name — for example before making a change, answering a question about " +
 			"the code, or exploring an unfamiliar project. The codebase must be indexed first " +
 			"with `index_codebase`; pass the same `project_root` you used there. " +
-			"Write the `query` as a natural-language description of what you are looking for " +
-			"(e.g. \"where user sessions are validated\") rather than a bare identifier — " +
-			"this finds relevant code even when it uses different terminology. Each result " +
+			"CRITICAL: the `query` MUST be a full natural-language description of what the " +
+			"code does — a phrase or sentence describing behavior, intent, or a task " +
+			"(e.g. \"where user sessions are validated\" or \"retry logic for failed HTTP " +
+			"requests\"). DO NOT pass bare identifiers, symbol names, file names, or " +
+			"keyword fragments — this is a semantic search, not grep, and identifier-style " +
+			"queries produce poor results. Always phrase the query the way you would " +
+			"describe the code to another engineer. Each result " +
 			"includes its file path and line range; a higher `score` means a stronger match. " +
 			"If results look incomplete or stale, re-run `index_codebase` and search again.",
 	}, s.handleSearch)
