@@ -118,17 +118,17 @@ func (i *Indexer) Index(ctx context.Context, projectRoot string) (*IndexResult, 
 			return result, fmt.Errorf("indexer: lookup %s: %w", f.RelPath, err)
 		}
 
-		chunks, err := chunker.Split(f.Language, content)
+		preamble, chunks, err := chunker.Split(f.Language, content)
 		if err != nil {
 			return result, fmt.Errorf("indexer: chunk %s: %w", f.RelPath, err)
 		}
 
-		embeddings, err := i.embedChunks(ctx, f.RelPath, chunks)
+		embeddings, err := i.embedChunks(ctx, f.RelPath, preamble, chunks)
 		if err != nil {
 			return result, err
 		}
 
-		if err := i.writeFile(ctx, absRoot, f, hash, chunks, embeddings); err != nil {
+		if err := i.writeFile(ctx, absRoot, f, hash, preamble, chunks, embeddings); err != nil {
 			return result, fmt.Errorf("indexer: write %s: %w", f.RelPath, err)
 		}
 		result.FilesChanged++
@@ -186,6 +186,7 @@ func (i *Indexer) Search(ctx context.Context, projectRoot, query string, topK in
 			c.start_line,
 			c.end_line,
 			c.content,
+			f.context,
 			1 - (c.embedding <=> $1) AS score
 		FROM chunks c
 		JOIN files f ON f.project_root = c.project_root AND f.path = c.file_path
@@ -199,12 +200,15 @@ func (i *Indexer) Search(ctx context.Context, projectRoot, query string, topK in
 	defer rows.Close()
 
 	var hits []Hit
+	var contexts []string
 	for rows.Next() {
 		h := Hit{ProjectRoot: absRoot}
-		if err := rows.Scan(&h.FilePath, &h.Language, &h.Kind, &h.Symbol, &h.StartLine, &h.EndLine, &h.Content, &h.Score); err != nil {
+		var fileContext string
+		if err := rows.Scan(&h.FilePath, &h.Language, &h.Kind, &h.Symbol, &h.StartLine, &h.EndLine, &h.Content, &fileContext, &h.Score); err != nil {
 			return nil, fmt.Errorf("indexer: scan hit: %w", err)
 		}
 		hits = append(hits, h)
+		contexts = append(contexts, fileContext)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -219,7 +223,7 @@ func (i *Indexer) Search(ctx context.Context, projectRoot, query string, topK in
 
 	docs := make([]string, len(hits))
 	for j, h := range hits {
-		docs[j] = formatChunkForModel(h.FilePath, h.Kind, h.Symbol, h.Content)
+		docs[j] = formatChunkForModel(h.FilePath, contexts[j], h.Kind, h.Symbol, h.Content)
 	}
 	indexes, scores, err := i.reranker.Rerank(ctx, query, docs, topK)
 	if err != nil {
@@ -237,15 +241,15 @@ func (i *Indexer) Search(ctx context.Context, projectRoot, query string, topK in
 	return out, nil
 }
 
-// embedChunks builds the embedding-input strings for each chunk (with file +
-// symbol context prepended) and embeds them in batches.
-func (i *Indexer) embedChunks(ctx context.Context, relPath string, chunks []chunker.Chunk) ([][]float32, error) {
+// embedChunks builds the embedding-input strings for each chunk (with the file
+// path, preamble, and symbol prepended as context) and embeds them in batches.
+func (i *Indexer) embedChunks(ctx context.Context, relPath, preamble string, chunks []chunker.Chunk) ([][]float32, error) {
 	if len(chunks) == 0 {
 		return nil, nil
 	}
 	inputs := make([]string, len(chunks))
 	for j, c := range chunks {
-		inputs[j] = formatChunkForModel(relPath, c.Kind, c.Symbol, c.Content)
+		inputs[j] = formatChunkForModel(relPath, preamble, c.Kind, c.Symbol, c.Content)
 	}
 
 	out := make([][]float32, 0, len(chunks))
@@ -267,17 +271,18 @@ func (i *Indexer) embedChunks(ctx context.Context, relPath string, chunks []chun
 }
 
 // writeFile upserts the file row and replaces its chunks atomically.
-func (i *Indexer) writeFile(ctx context.Context, projectRoot string, f walker.File, hash string, chunks []chunker.Chunk, embeddings [][]float32) error {
+func (i *Indexer) writeFile(ctx context.Context, projectRoot string, f walker.File, hash, fileContext string, chunks []chunker.Chunk, embeddings [][]float32) error {
 	return pgx.BeginFunc(ctx, i.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO files (project_root, path, sha256, language, byte_size, indexed_at)
-			VALUES ($1, $2, $3, $4, $5, now())
+			INSERT INTO files (project_root, path, sha256, language, byte_size, context, indexed_at)
+			VALUES ($1, $2, $3, $4, $5, $6, now())
 			ON CONFLICT (project_root, path) DO UPDATE
 				SET sha256     = EXCLUDED.sha256,
 				    language   = EXCLUDED.language,
 				    byte_size  = EXCLUDED.byte_size,
+				    context    = EXCLUDED.context,
 				    indexed_at = now()
-		`, projectRoot, f.RelPath, hash, f.Language, f.SizeBytes); err != nil {
+		`, projectRoot, f.RelPath, hash, f.Language, f.SizeBytes, fileContext); err != nil {
 			return fmt.Errorf("upsert file: %w", err)
 		}
 
@@ -357,17 +362,23 @@ func (i *Indexer) pruneMissing(ctx context.Context, projectRoot string, seen map
 	return int(tag.RowsAffected()), nil
 }
 
-// formatChunkForModel prepends a small metadata header to a chunk so the
-// embedder (at index time) and the reranker (at search time) both see the
-// file path and symbol alongside the code body. This is a known
-// retrieval-quality trick for code embeddings, and using the same shape on
-// both sides keeps the two stages calibrated to each other.
-func formatChunkForModel(relPath, kind, symbol, content string) string {
+// formatChunkForModel prepends context to a chunk so the embedder (at index
+// time) and the reranker (at search time) both see the file path, symbol, and
+// file preamble (package/module clause + imports) alongside the code body.
+// The preamble recovers signal a bare declaration loses — which package the
+// chunk lives in and what it imports. It's stored on the files row so the
+// search side can reproduce the exact shape the embedder saw, keeping the two
+// stages calibrated to each other.
+func formatChunkForModel(relPath, fileContext, kind, symbol, content string) string {
 	header := "file: " + relPath + "\nkind: " + kind
 	if symbol != "" {
 		header += "\nsymbol: " + symbol
 	}
-	return header + "\n\n" + content
+	body := content
+	if fileContext != "" {
+		body = fileContext + "\n\n" + content
+	}
+	return header + "\n\n" + body
 }
 
 func resolveRoot(p string) (string, error) {
