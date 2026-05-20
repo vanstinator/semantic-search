@@ -58,28 +58,41 @@ func (r *Refresher) refreshAll(ctx context.Context) {
 		if ctx.Err() != nil {
 			return // shutting down
 		}
-		log.Printf("refresher: list projects: %v", err)
+		log.Printf("refresher: list projects failed: %v", err)
 		return
 	}
 	if len(roots) == 0 {
+		log.Print("refresher: cycle skipped — no projects indexed yet")
 		return
 	}
 
-	log.Printf("refresher: reindexing %d project(s)", len(roots))
+	log.Printf("refresher: cycle start — %d project(s)", len(roots))
+	cycleStart := time.Now()
+	var indexed, failed int
+
 	for _, root := range roots {
 		if ctx.Err() != nil {
-			return // shutting down; pick up the rest next cycle
+			log.Printf("refresher: cycle interrupted by shutdown after %d/%d project(s)", indexed+failed, len(roots))
+			return
 		}
+
+		log.Printf("refresher: indexing %s", root)
+		start := time.Now()
 		res, err := r.indexer.Index(ctx, root)
+		took := time.Since(start).Round(time.Millisecond)
 		if err != nil {
-			log.Printf("refresher: index %s: %v", root, err)
+			failed++
+			log.Printf("refresher: indexing %s failed after %s: %v", root, took, err)
 			continue
 		}
-		if res.FilesChanged > 0 || res.FilesDeleted > 0 {
-			log.Printf("refresher: %s: %d changed, %d deleted, %d chunks written",
-				root, res.FilesChanged, res.FilesDeleted, res.ChunksWritten)
-		}
+		indexed++
+		log.Printf("refresher: indexed %s in %s — scanned=%d changed=%d skipped=%d deleted=%d chunks=%d",
+			root, took,
+			res.FilesScanned, res.FilesChanged, res.FilesSkipped, res.FilesDeleted, res.ChunksWritten)
 	}
+
+	log.Printf("refresher: cycle complete — %d indexed, %d failed in %s",
+		indexed, failed, time.Since(cycleStart).Round(time.Millisecond))
 }
 
 // projectRoots returns every project_root in the database, oldest-indexed
