@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -32,7 +33,7 @@ var migrationsFS embed.FS
 // --- MCP tool: index_codebase ---
 
 type indexArgs struct {
-	ProjectRoot string `json:"project_root" jsonschema:"absolute filesystem path to the project's root directory; this path is the primary key under which the index is stored — pass the same value to search"`
+	ProjectRoot string `json:"project_root" jsonschema:"Absolute filesystem path to the root directory of the codebase to index. Use the same value when you later call code_search to search this codebase."`
 }
 
 type indexResult struct {
@@ -47,9 +48,9 @@ type indexResult struct {
 // --- MCP tool: search ---
 
 type searchArgs struct {
-	ProjectRoot string `json:"project_root" jsonschema:"absolute filesystem path to the project's root directory; must match the value previously passed to index_codebase"`
-	Query       string `json:"query" jsonschema:"the natural-language query to search for"`
-	TopK        int    `json:"top_k,omitempty" jsonschema:"maximum number of results to return (default 10)"`
+	ProjectRoot string `json:"project_root" jsonschema:"Absolute filesystem path to the codebase to search. Must be the same path you previously passed to index_codebase."`
+	Query       string `json:"query" jsonschema:"A natural-language description of the code you are looking for, e.g. 'where retry logic is applied to HTTP requests'. Describe intent rather than passing a bare identifier."`
+	TopK        int    `json:"top_k,omitempty" jsonschema:"Maximum number of results to return. Optional; defaults to 10. Increase it for broad exploration, lower it when you want only the closest match."`
 }
 
 type searchHit struct {
@@ -72,36 +73,77 @@ type server struct {
 	indexer *indexer.Indexer
 }
 
-// structuredOnly returns a CallToolResult whose Content slice is non-nil but
-// empty. The SDK only auto-fills Content with a JSON dump of the structured
-// result when Content == nil; setting it explicitly suppresses that duplicate
-// while leaving StructuredContent for modern clients to read.
-func structuredOnly() *mcp.CallToolResult {
-	return &mcp.CallToolResult{Content: []mcp.Content{}}
+// textResult wraps s as the sole Content of a tool result. The handlers pair
+// it with a nil `any` structured value so the SDK emits no structuredContent
+// and no output schema: Claude Code drops the Content blocks entirely whenever
+// structuredContent is present, so a text-only result is the only way the
+// model reliably receives this text rather than a raw JSON dump.
+func textResult(s string) *mcp.CallToolResult {
+	return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: s}}}
 }
 
-func (s *server) handleIndex(ctx context.Context, _ *mcp.CallToolRequest, args indexArgs) (*mcp.CallToolResult, indexResult, error) {
+func formatIndexResult(r indexResult) string {
+	return fmt.Sprintf("Indexed %s\n"+
+		"  files scanned: %d\n"+
+		"  files changed: %d\n"+
+		"  files skipped: %d\n"+
+		"  files deleted: %d\n"+
+		"  chunks written: %d",
+		r.ProjectRoot, r.FilesScanned, r.FilesChanged,
+		r.FilesSkipped, r.FilesDeleted, r.ChunksWritten)
+}
+
+func formatSearchResult(r searchResult) string {
+	if len(r.Hits) == 0 {
+		return fmt.Sprintf("No results in %s.", r.ProjectRoot)
+	}
+	noun := "results"
+	if len(r.Hits) == 1 {
+		noun = "result"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%d %s in %s\n", len(r.Hits), noun, r.ProjectRoot)
+	for i, h := range r.Hits {
+		desc := h.Kind
+		if h.Symbol != "" {
+			desc = strings.TrimSpace(h.Kind + " " + h.Symbol)
+		}
+		if desc != "" {
+			desc = "  " + desc
+		}
+		fmt.Fprintf(&b, "\n%d. %s:%d-%d%s  score %.3f\n",
+			i+1, h.FilePath, h.StartLine, h.EndLine, desc, h.Score)
+		b.WriteString(h.Content)
+		if !strings.HasSuffix(h.Content, "\n") {
+			b.WriteByte('\n')
+		}
+	}
+	return b.String()
+}
+
+func (s *server) handleIndex(ctx context.Context, _ *mcp.CallToolRequest, args indexArgs) (*mcp.CallToolResult, any, error) {
 	r, err := s.indexer.Index(ctx, args.ProjectRoot)
 	if err != nil {
-		return nil, indexResult{}, err
+		return nil, nil, err
 	}
-	return structuredOnly(), indexResult{
+	out := indexResult{
 		ProjectRoot:   r.ProjectRoot,
 		FilesScanned:  r.FilesScanned,
 		FilesChanged:  r.FilesChanged,
 		FilesSkipped:  r.FilesSkipped,
 		FilesDeleted:  r.FilesDeleted,
 		ChunksWritten: r.ChunksWritten,
-	}, nil
+	}
+	return textResult(formatIndexResult(out)), nil, nil
 }
 
-func (s *server) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, args searchArgs) (*mcp.CallToolResult, searchResult, error) {
+func (s *server) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, args searchArgs) (*mcp.CallToolResult, any, error) {
 	if args.Query == "" {
-		return nil, searchResult{}, fmt.Errorf("query is required")
+		return nil, nil, fmt.Errorf("query is required")
 	}
 	hits, err := s.indexer.Search(ctx, args.ProjectRoot, args.Query, args.TopK)
 	if err != nil {
-		return nil, searchResult{}, err
+		return nil, nil, err
 	}
 	out := searchResult{ProjectRoot: args.ProjectRoot, Hits: make([]searchHit, 0, len(hits))}
 	for _, h := range hits {
@@ -116,7 +158,7 @@ func (s *server) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, args 
 			Content:   h.Content,
 		})
 	}
-	return structuredOnly(), out, nil
+	return textResult(formatSearchResult(out)), nil, nil
 }
 
 func (s *server) newMCPServer() *mcp.Server {
@@ -127,25 +169,27 @@ func (s *server) newMCPServer() *mcp.Server {
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "index_codebase",
-		Description: "Index a codebase for semantic search. " +
-			"Pass the absolute path to the project's root directory as `project_root`. " +
-			"Files are enumerated via `git ls-files` (so .gitignore is respected), " +
-			"chunked along AST boundaries for known code languages or line windows for text, " +
-			"embedded with voyage-code-3, and stored in Postgres. Subsequent calls re-index " +
-			"only files whose sha256 has changed; files removed from disk are dropped from the index. " +
-			"The `project_root` you pass here is the key used for retrieval — pass the same value to `search`.",
+		Description: "Build or refresh the semantic search index for a codebase. " +
+			"Call this before using `code_search` on a project, and call it again whenever " +
+			"files have changed and you want fresh results. Pass the absolute path to the " +
+			"project's root directory as `project_root`. Indexing is incremental and safe to " +
+			"re-run: only changed files are re-processed, so repeat calls are cheap. " +
+			"Remember the exact `project_root` you pass — you must give the same value to " +
+			"`code_search` to search this codebase.",
 	}, s.handleIndex)
 
 	mcp.AddTool(srv, &mcp.Tool{
 		Name: "code_search",
-		Description: "Semantic search over a previously indexed codebase. " +
-			"Always pass `project_root` (the absolute path you used with `index_codebase`) " +
-			"so the search is scoped to the right project. Uses two-stage retrieval: a vector " +
-			"search over voyage-code-3 embeddings pulls a wide candidate pool, then rerank-2.5 " +
-			"re-orders that pool against the query and returns the top-k. The `score` on each hit " +
-			"is the reranker's relevance score (higher is better) when rerank is enabled, or " +
-			"cosine similarity otherwise. Use natural-language descriptions of intent rather than " +
-			"literal identifiers for best results.",
+		Description: "Search a codebase by meaning to find the code relevant to a task. " +
+			"Use this to locate where functionality lives when you don't know the exact file " +
+			"or symbol name — for example before making a change, answering a question about " +
+			"the code, or exploring an unfamiliar project. The codebase must be indexed first " +
+			"with `index_codebase`; pass the same `project_root` you used there. " +
+			"Write the `query` as a natural-language description of what you are looking for " +
+			"(e.g. \"where user sessions are validated\") rather than a bare identifier — " +
+			"this finds relevant code even when it uses different terminology. Each result " +
+			"includes its file path and line range; a higher `score` means a stronger match. " +
+			"If results look incomplete or stale, re-run `index_codebase` and search again.",
 	}, s.handleSearch)
 
 	return srv
