@@ -10,7 +10,11 @@
       "Bash(go vet *)",
       "Bash(docker compose *)",
       "Bash(go doc *)",
-      "Bash(git checkout *)"
+      "Bash(git checkout *)",
+      "WebSearch",
+      "WebFetch(domain:docs.voyageai.com)",
+      "WebFetch(domain:blog.voyageai.com)",
+      "WebFetch(domain:docs.pinecone.io)"
     ]
   }
 }

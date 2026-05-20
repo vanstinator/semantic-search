@@ -134,9 +134,12 @@ func (s *server) newMCPServer() *mcp.Server {
 		Name: "code_search",
 		Description: "Semantic search over a previously indexed codebase. " +
 			"Always pass `project_root` (the absolute path you used with `index_codebase`) " +
-			"so the search is scoped to the right project. Returns the top-k most relevant chunks " +
-			"by cosine similarity to the query embedding. Use natural-language descriptions of intent " +
-			"rather than literal identifiers for best results.",
+			"so the search is scoped to the right project. Uses two-stage retrieval: a vector " +
+			"search over voyage-code-3 embeddings pulls a wide candidate pool, then rerank-2.5 " +
+			"re-orders that pool against the query and returns the top-k. The `score` on each hit " +
+			"is the reranker's relevance score (higher is better) when rerank is enabled, or " +
+			"cosine similarity otherwise. Use natural-language descriptions of intent rather than " +
+			"literal identifiers for best results.",
 	}, s.handleSearch)
 
 	return srv
@@ -178,7 +181,26 @@ func main() {
 		log.Fatalf("voyage client: %v", err)
 	}
 
-	srv := &server{indexer: indexer.New(pool, embedder)}
+	// Two-stage retrieval is on by default with rerank-2.5. Set
+	// VOYAGE_RERANK_MODEL to a different model name (e.g. rerank-2.5-lite)
+	// to swap, or to "off" to disable the second stage entirely.
+	var reranker indexer.Reranker
+	rerankModel := os.Getenv("VOYAGE_RERANK_MODEL")
+	if rerankModel == "" {
+		rerankModel = "rerank-2.5"
+	}
+	if rerankModel != "off" {
+		r, err := voyage.NewReranker(voyageKey, voyage.WithRerankModel(rerankModel))
+		if err != nil {
+			log.Fatalf("voyage reranker: %v", err)
+		}
+		reranker = r
+		log.Printf("rerank enabled: model=%s", rerankModel)
+	} else {
+		log.Print("rerank disabled (VOYAGE_RERANK_MODEL=off)")
+	}
+
+	srv := &server{indexer: indexer.New(pool, embedder, reranker)}
 	mcpServer := srv.newMCPServer()
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return mcpServer

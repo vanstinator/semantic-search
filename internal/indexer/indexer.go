@@ -23,10 +23,14 @@ import (
 type Indexer struct {
 	pool     *pgxpool.Pool
 	embedder Embedder
+	// reranker is optional; nil means Search returns vector-index results
+	// directly. When set, Search retrieves a wider candidate pool and lets
+	// the reranker pick the final top-k.
+	reranker Reranker
 }
 
-func New(pool *pgxpool.Pool, embedder Embedder) *Indexer {
-	return &Indexer{pool: pool, embedder: embedder}
+func New(pool *pgxpool.Pool, embedder Embedder, reranker Reranker) *Indexer {
+	return &Indexer{pool: pool, embedder: embedder, reranker: reranker}
 }
 
 // IndexResult summarizes a single Index run.
@@ -55,6 +59,17 @@ type Hit struct {
 // embedBatchSize bounds how many chunks we hand the embedder at once. Voyage
 // caps batches at 128; smaller batches give a more responsive failure mode.
 const embedBatchSize = 64
+
+// Two-stage retrieval: pull a wider candidate pool from the vector index,
+// then let the reranker pick the requested top-k. The pool is 5× topK
+// clamped to [50, 200]; Voyage's reranker accepts up to 1,000 docs per
+// request and the 600K token budget is plenty of headroom for code chunks
+// at this scale.
+const (
+	rerankPoolMultiplier = 5
+	rerankPoolMin        = 50
+	rerankPoolMax        = 200
+)
 
 // Index walks projectRoot, chunks each text file, embeds new/changed chunks,
 // and writes them. Files unchanged since last index (matching sha256) are
@@ -129,8 +144,10 @@ func (i *Indexer) Index(ctx context.Context, projectRoot string) (*IndexResult, 
 	return result, nil
 }
 
-// Search embeds the query and returns the top-k chunks for the given project,
-// ranked by cosine similarity.
+// Search embeds the query and returns the top-k chunks for the given
+// project. When a reranker is configured, it's used as a second stage: the
+// vector index supplies a wider candidate pool, the reranker picks the
+// final top-k and replaces cosine similarity with its relevance score.
 func (i *Indexer) Search(ctx context.Context, projectRoot, query string, topK int) ([]Hit, error) {
 	if topK <= 0 {
 		topK = 10
@@ -149,6 +166,17 @@ func (i *Indexer) Search(ctx context.Context, projectRoot, query string, topK in
 	}
 	qvec := pgvector.NewVector(embeddings[0])
 
+	candidateK := topK
+	if i.reranker != nil {
+		candidateK = topK * rerankPoolMultiplier
+		if candidateK < rerankPoolMin {
+			candidateK = rerankPoolMin
+		}
+		if candidateK > rerankPoolMax {
+			candidateK = rerankPoolMax
+		}
+	}
+
 	rows, err := i.pool.Query(ctx, `
 		SELECT
 			c.file_path,
@@ -164,7 +192,7 @@ func (i *Indexer) Search(ctx context.Context, projectRoot, query string, topK in
 		WHERE c.project_root = $2
 		ORDER BY c.embedding <=> $1
 		LIMIT $3
-	`, qvec, absRoot, topK)
+	`, qvec, absRoot, candidateK)
 	if err != nil {
 		return nil, fmt.Errorf("indexer: search query: %w", err)
 	}
@@ -178,7 +206,35 @@ func (i *Indexer) Search(ctx context.Context, projectRoot, query string, topK in
 		}
 		hits = append(hits, h)
 	}
-	return hits, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if i.reranker == nil || len(hits) <= 1 {
+		if len(hits) > topK {
+			hits = hits[:topK]
+		}
+		return hits, nil
+	}
+
+	docs := make([]string, len(hits))
+	for j, h := range hits {
+		docs[j] = formatChunkForModel(h.FilePath, h.Kind, h.Symbol, h.Content)
+	}
+	indexes, scores, err := i.reranker.Rerank(ctx, query, docs, topK)
+	if err != nil {
+		return nil, fmt.Errorf("indexer: rerank: %w", err)
+	}
+	out := make([]Hit, len(indexes))
+	for j, idx := range indexes {
+		if idx < 0 || idx >= len(hits) {
+			return nil, fmt.Errorf("indexer: reranker returned out-of-range index %d", idx)
+		}
+		h := hits[idx]
+		h.Score = scores[j]
+		out[j] = h
+	}
+	return out, nil
 }
 
 // embedChunks builds the embedding-input strings for each chunk (with file +
@@ -189,7 +245,7 @@ func (i *Indexer) embedChunks(ctx context.Context, relPath string, chunks []chun
 	}
 	inputs := make([]string, len(chunks))
 	for j, c := range chunks {
-		inputs[j] = formatForEmbedding(relPath, c)
+		inputs[j] = formatChunkForModel(relPath, c.Kind, c.Symbol, c.Content)
 	}
 
 	out := make([][]float32, 0, len(chunks))
@@ -301,15 +357,17 @@ func (i *Indexer) pruneMissing(ctx context.Context, projectRoot string, seen map
 	return int(tag.RowsAffected()), nil
 }
 
-// formatForEmbedding prepends a small metadata header to each chunk so the
-// embedder sees the file path and symbol alongside the code body. This is a
-// known retrieval-quality trick for code embeddings.
-func formatForEmbedding(relPath string, c chunker.Chunk) string {
-	header := "file: " + relPath + "\nkind: " + c.Kind
-	if c.Symbol != "" {
-		header += "\nsymbol: " + c.Symbol
+// formatChunkForModel prepends a small metadata header to a chunk so the
+// embedder (at index time) and the reranker (at search time) both see the
+// file path and symbol alongside the code body. This is a known
+// retrieval-quality trick for code embeddings, and using the same shape on
+// both sides keeps the two stages calibrated to each other.
+func formatChunkForModel(relPath, kind, symbol, content string) string {
+	header := "file: " + relPath + "\nkind: " + kind
+	if symbol != "" {
+		header += "\nsymbol: " + symbol
 	}
-	return header + "\n\n" + c.Content
+	return header + "\n\n" + content
 }
 
 func resolveRoot(p string) (string, error) {
