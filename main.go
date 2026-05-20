@@ -18,7 +18,13 @@ import (
 	"github.com/vanstinator/semantic-search/internal/db"
 	"github.com/vanstinator/semantic-search/internal/embedder/voyage"
 	"github.com/vanstinator/semantic-search/internal/indexer"
+	"github.com/vanstinator/semantic-search/internal/refresher"
 )
+
+// defaultReindexInterval is how often the background refresher reindexes
+// every known project. Override with REINDEX_INTERVAL (a Go duration, e.g.
+// "10m" or "30s"); set it to "off" to disable the refresher entirely.
+const defaultReindexInterval = 5 * time.Minute
 
 //go:embed migrations/*.sql
 var migrationsFS embed.FS
@@ -201,6 +207,29 @@ func main() {
 	}
 
 	srv := &server{indexer: indexer.New(pool, embedder, reranker)}
+
+	// Background refresher: reindex every known project on an interval so
+	// on-disk edits are picked up without a manual index_codebase call.
+	reindexInterval := defaultReindexInterval
+	switch v := os.Getenv("REINDEX_INTERVAL"); v {
+	case "":
+		// keep the default
+	case "off":
+		reindexInterval = 0
+	default:
+		d, err := time.ParseDuration(v)
+		if err != nil {
+			log.Fatalf("invalid REINDEX_INTERVAL %q: %v", v, err)
+		}
+		reindexInterval = d
+	}
+	if reindexInterval > 0 {
+		go refresher.New(pool, srv.indexer, reindexInterval).Run(ctx)
+		log.Printf("background reindex every %s", reindexInterval)
+	} else {
+		log.Print("background reindex disabled (REINDEX_INTERVAL=off)")
+	}
+
 	mcpServer := srv.newMCPServer()
 	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
 		return mcpServer

@@ -14,7 +14,8 @@
       "WebSearch",
       "WebFetch(domain:docs.voyageai.com)",
       "WebFetch(domain:blog.voyageai.com)",
-      "WebFetch(domain:docs.pinecone.io)"
+      "WebFetch(domain:docs.pinecone.io)",
+      "mcp__semantic-search__code_search"
     ]
   }
 }
