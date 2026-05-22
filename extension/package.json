@@ -1,0 +1,59 @@
+{
+  "name": "semantic-search",
+  "displayName": "Semantic Search",
+  "description": "Sync and semantically search your codebase from the sidebar.",
+  "version": "0.0.1",
+  "publisher": "vanstinator",
+  "engines": {
+    "vscode": "^1.90.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./out/extension.js",
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "semanticSearch",
+          "title": "Semantic Search",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "semanticSearch": [
+        {
+          "id": "semanticSearch.panel",
+          "name": "Semantic Search",
+          "type": "webview"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Semantic Search",
+      "properties": {
+        "semanticSearch.serverUrl": {
+          "type": "string",
+          "default": "http://localhost:3333",
+          "description": "Base URL of the semantic-search server."
+        },
+        "semanticSearch.resultLimit": {
+          "type": "number",
+          "default": 15,
+          "description": "Maximum number of search results to request."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "compile": "tsc -p ./",
+    "watch": "tsc -watch -p ./",
+    "vscode:prepublish": "npm run compile"
+  },
+  "devDependencies": {
+    "@types/node": "^20.11.0",
+    "@types/vscode": "^1.90.0",
+    "typescript": "^5.4.0"
+  }
+}

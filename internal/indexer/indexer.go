@@ -71,10 +71,35 @@ const (
 	rerankPoolMax        = 200
 )
 
+// Progress is an incremental status update emitted during an Index run so
+// callers (the REST API's sync endpoint) can drive a progress bar.
+type Progress struct {
+	Phase          string `json:"phase"` // "index", "prune", "done"
+	FilesTotal     int    `json:"files_total"`
+	FilesProcessed int    `json:"files_processed"`
+	CurrentFile    string `json:"current_file,omitempty"`
+}
+
+// ProgressFunc receives Progress updates. It is called synchronously from the
+// indexing goroutine, so it must return promptly.
+type ProgressFunc func(Progress)
+
 // Index walks projectRoot, chunks each text file, embeds new/changed chunks,
-// and writes them. Files unchanged since last index (matching sha256) are
-// skipped. Files present in the database but no longer on disk are removed.
+// and writes them. It is IndexWithProgress with no progress reporting.
 func (i *Indexer) Index(ctx context.Context, projectRoot string) (*IndexResult, error) {
+	return i.IndexWithProgress(ctx, projectRoot, nil)
+}
+
+// IndexWithProgress is Index with per-file progress reporting. Files unchanged
+// since last index (matching sha256) are skipped. Files present in the
+// database but no longer on disk are removed. progress may be nil.
+func (i *Indexer) IndexWithProgress(ctx context.Context, projectRoot string, progress ProgressFunc) (*IndexResult, error) {
+	emit := func(p Progress) {
+		if progress != nil {
+			progress(p)
+		}
+	}
+
 	absRoot, err := resolveRoot(projectRoot)
 	if err != nil {
 		return nil, err
@@ -96,8 +121,15 @@ func (i *Indexer) Index(ctx context.Context, projectRoot string) (*IndexResult, 
 	result := &IndexResult{ProjectRoot: absRoot, FilesScanned: len(files)}
 	seen := make(map[string]bool, len(files))
 
-	for _, f := range files {
+	emit(Progress{Phase: "index", FilesTotal: len(files)})
+	for idx, f := range files {
 		seen[f.RelPath] = true
+		emit(Progress{
+			Phase:          "index",
+			FilesTotal:     len(files),
+			FilesProcessed: idx,
+			CurrentFile:    f.RelPath,
+		})
 
 		content, err := os.ReadFile(f.AbsPath)
 		if err != nil {
@@ -135,12 +167,14 @@ func (i *Indexer) Index(ctx context.Context, projectRoot string) (*IndexResult, 
 		result.ChunksWritten += len(chunks)
 	}
 
+	emit(Progress{Phase: "prune", FilesTotal: len(files), FilesProcessed: len(files)})
 	deleted, err := i.pruneMissing(ctx, absRoot, seen)
 	if err != nil {
 		return result, fmt.Errorf("indexer: prune: %w", err)
 	}
 	result.FilesDeleted = deleted
 
+	emit(Progress{Phase: "done", FilesTotal: len(files), FilesProcessed: len(files)})
 	return result, nil
 }
 

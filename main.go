@@ -16,6 +16,7 @@ import (
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/vanstinator/semantic-search/internal/api"
 	"github.com/vanstinator/semantic-search/internal/db"
 	"github.com/vanstinator/semantic-search/internal/embedder/voyage"
 	"github.com/vanstinator/semantic-search/internal/indexer"
@@ -285,6 +286,7 @@ func main() {
 
 	mux := http.NewServeMux()
 	mux.Handle("/mcp", mcpHandler)
+	mux.Handle("/api/", api.New(srv.indexer, pool))
 
 	httpSrv := &http.Server{
 		Addr:              addr,
