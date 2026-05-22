@@ -2,6 +2,12 @@
 // indexing. It defers to git's ignore semantics by shelling out to
 // `git ls-files`, which respects .gitignore, nested ignores, and global
 // excludes without us reimplementing them.
+//
+// On top of git's ignores, a project may carry a .semanticignore file at its
+// root: a .gitignore-syntax list of paths to exclude from indexing only. This
+// is the lever for dropping files that are deliberately committed but make
+// poor retrieval targets — generated code, vendored docs, fixture trees —
+// which git itself has no reason to ignore.
 package walker
 
 import (
@@ -13,7 +19,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	ignore "github.com/sabhiram/go-gitignore"
 )
+
+// ignoreFileName is the per-project ignore file, read from the project root.
+const ignoreFileName = ".semanticignore"
 
 // File is a candidate for indexing.
 type File struct {
@@ -58,8 +69,19 @@ func Walk(ctx context.Context, root string, opts Options) ([]File, error) {
 		return nil, err
 	}
 
+	ignored, err := loadIgnore(absRoot)
+	if err != nil {
+		return nil, err
+	}
+
 	out := make([]File, 0, len(rels))
 	for _, rel := range rels {
+		// git ls-files only applies its --exclude flags to untracked files,
+		// so .semanticignore is the only thing that can drop tracked ones.
+		if ignored != nil && ignored.MatchesPath(rel) {
+			continue
+		}
+
 		abs := filepath.Join(absRoot, rel)
 
 		info, err := os.Lstat(abs)
@@ -128,6 +150,22 @@ func gitListFiles(ctx context.Context, root string) ([]string, error) {
 		out = append(out, string(p))
 	}
 	return out, nil
+}
+
+// loadIgnore reads <root>/.semanticignore. A missing file is not an error —
+// it just means nothing beyond git's own ignores is excluded, and a nil
+// matcher is returned. Patterns use .gitignore syntax (anchoring, **,
+// trailing-slash directory matches, and ! negation) and are matched against
+// repo-relative paths.
+func loadIgnore(root string) (*ignore.GitIgnore, error) {
+	matcher, err := ignore.CompileIgnoreFile(filepath.Join(root, ignoreFileName))
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("walker: read %s: %w", ignoreFileName, err)
+	}
+	return matcher, nil
 }
 
 // languageForPath maps a file path to a language identifier. Returns "" if

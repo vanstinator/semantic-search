@@ -1,0 +1,6 @@
+# Paths excluded from semantic-search indexing only (not from git).
+# Same syntax as .gitignore: anchoring, **, trailing-slash directory
+# matches, and ! negation. Matched against repo-relative paths.
+
+# Committed Claude Code skill bundles — not this project's own code.
+.agents/
