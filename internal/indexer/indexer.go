@@ -301,7 +301,7 @@ func (i *Indexer) indexFile(ctx context.Context, projectRoot string, f walker.Fi
 // final top-k and replaces cosine similarity with its relevance score.
 func (i *Indexer) Search(ctx context.Context, projectRoot, query string, topK int) ([]Hit, error) {
 	if topK <= 0 {
-		topK = 10
+		topK = 5
 	}
 	absRoot, err := resolveRoot(projectRoot)
 	if err != nil {

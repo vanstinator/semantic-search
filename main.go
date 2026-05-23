@@ -52,7 +52,7 @@ type indexResult struct {
 type searchArgs struct {
 	ProjectRoot string `json:"project_root" jsonschema:"Absolute filesystem path to the codebase to search. Must be the same path you previously passed to index_codebase."`
 	Query       string `json:"query" jsonschema:"REQUIRED natural-language description of what the code does, phrased as a sentence or phrase about behavior or intent, e.g. 'where retry logic is applied to HTTP requests'. This is a semantic search, not grep: never pass bare identifiers, symbol names, file names, or keyword fragments — always describe the code the way you would explain it to another engineer."`
-	TopK        int    `json:"top_k,omitempty" jsonschema:"Maximum number of results to return. Optional; defaults to 10. Increase it for broad exploration, lower it when you want only the closest match."`
+	TopK        int    `json:"top_k,omitempty" jsonschema:"Maximum number of results to return. Optional; defaults to 5. Increase it for broad exploration, lower it when you want only the closest match."`
 }
 
 type searchHit struct {
