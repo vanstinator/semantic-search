@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -217,6 +218,28 @@ func main() {
 		log.Fatal("VOYAGE_API_KEY is required")
 	}
 
+	// INDEX_CONCURRENCY sets how many files a sync indexes in parallel.
+	concurrency := indexer.DefaultConcurrency
+	if v := os.Getenv("INDEX_CONCURRENCY"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 || n > 1024 {
+			log.Fatalf("invalid INDEX_CONCURRENCY %q: want a positive integer (max 1024)", v)
+		}
+		concurrency = n
+	}
+
+	// VOYAGE_MAX_RPM caps how high the adaptive embedding limiter may probe;
+	// unset leaves the client's default ceiling in place.
+	var voyageOpts []voyage.Option
+	if v := os.Getenv("VOYAGE_MAX_RPM"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			log.Fatalf("invalid VOYAGE_MAX_RPM %q: want a positive integer", v)
+		}
+		voyageOpts = append(voyageOpts, voyage.WithMaxRPM(n))
+		log.Printf("voyage embedding ceiling: %d RPM", n)
+	}
+
 	migrations, err := fs.Sub(migrationsFS, "migrations")
 	if err != nil {
 		log.Fatalf("migrations sub-fs: %v", err)
@@ -225,13 +248,15 @@ func main() {
 		log.Fatalf("migrate: %v", err)
 	}
 
-	pool, err := db.Connect(ctx, databaseURL)
+	// One connection per indexing worker, plus headroom for status and
+	// search queries that run while a sync is in flight.
+	pool, err := db.Connect(ctx, databaseURL, int32(concurrency)+8)
 	if err != nil {
 		log.Fatalf("db connect: %v", err)
 	}
 	defer pool.Close()
 
-	embedder, err := voyage.New(voyageKey)
+	embedder, err := voyage.New(voyageKey, voyageOpts...)
 	if err != nil {
 		log.Fatalf("voyage client: %v", err)
 	}
@@ -255,7 +280,8 @@ func main() {
 		log.Print("rerank disabled (VOYAGE_RERANK_MODEL=off)")
 	}
 
-	srv := &server{indexer: indexer.New(pool, embedder, reranker)}
+	srv := &server{indexer: indexer.New(pool, embedder, reranker, indexer.WithConcurrency(concurrency))}
+	log.Printf("indexing concurrency: %d workers", concurrency)
 
 	// Background refresher: reindex every known project on an interval so
 	// on-disk edits are picked up without a manual index_codebase call.

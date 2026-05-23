@@ -8,10 +8,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	pgvector "github.com/pgvector/pgvector-go"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/vanstinator/semantic-search/internal/chunker"
 	"github.com/vanstinator/semantic-search/internal/walker"
@@ -27,10 +29,43 @@ type Indexer struct {
 	// directly. When set, Search retrieves a wider candidate pool and lets
 	// the reranker pick the final top-k.
 	reranker Reranker
+	// concurrency bounds how many files IndexWithProgress processes in
+	// parallel. The embedder's own rate limiter caps the outbound API
+	// request rate; this caps goroutines, in-flight file content, and the
+	// database connections held by writes.
+	concurrency int
 }
 
-func New(pool *pgxpool.Pool, embedder Embedder, reranker Reranker) *Indexer {
-	return &Indexer{pool: pool, embedder: embedder, reranker: reranker}
+// DefaultConcurrency is the worker count used when WithConcurrency is not
+// given. File indexing is I/O-bound — each worker spends most of its time
+// waiting on an embedding request — so the pool is sized above GOMAXPROCS.
+const DefaultConcurrency = 16
+
+// Option configures an Indexer.
+type Option func(*Indexer)
+
+// WithConcurrency sets how many files are indexed in parallel. Values below 1
+// are ignored. The database pool must have a connection per worker plus
+// headroom; see db.Connect.
+func WithConcurrency(n int) Option {
+	return func(i *Indexer) {
+		if n > 0 {
+			i.concurrency = n
+		}
+	}
+}
+
+func New(pool *pgxpool.Pool, embedder Embedder, reranker Reranker, opts ...Option) *Indexer {
+	i := &Indexer{
+		pool:        pool,
+		embedder:    embedder,
+		reranker:    reranker,
+		concurrency: DefaultConcurrency,
+	}
+	for _, opt := range opts {
+		opt(i)
+	}
+	return i
 }
 
 // IndexResult summarizes a single Index run.
@@ -77,11 +112,16 @@ type Progress struct {
 	Phase          string `json:"phase"` // "index", "prune", "done"
 	FilesTotal     int    `json:"files_total"`
 	FilesProcessed int    `json:"files_processed"`
-	CurrentFile    string `json:"current_file,omitempty"`
+	// CurrentFile is a recently-completed file. With concurrent indexing
+	// there is no single in-flight file; this is whichever worker finished
+	// most recently when the update was emitted.
+	CurrentFile string `json:"current_file,omitempty"`
 }
 
-// ProgressFunc receives Progress updates. It is called synchronously from the
-// indexing goroutine, so it must return promptly.
+// ProgressFunc receives Progress updates. During the indexing phase it is
+// invoked from one dedicated goroutine — never concurrently — so it need not
+// be safe for concurrent use. It must still return promptly: a slow callback
+// delays progress updates, though it no longer holds up indexing itself.
 type ProgressFunc func(Progress)
 
 // Index walks projectRoot, chunks each text file, embeds new/changed chunks,
@@ -93,6 +133,12 @@ func (i *Indexer) Index(ctx context.Context, projectRoot string) (*IndexResult, 
 // IndexWithProgress is Index with per-file progress reporting. Files unchanged
 // since last index (matching sha256) are skipped. Files present in the
 // database but no longer on disk are removed. progress may be nil.
+//
+// Files are indexed by a pool of i.concurrency workers. The pool bounds
+// goroutines and database connections; the embedder's own rate limiter — not
+// this pool — governs the outbound API request rate. The first worker error
+// cancels the rest and is returned, along with a result holding whatever
+// completed before the failure.
 func (i *Indexer) IndexWithProgress(ctx context.Context, projectRoot string, progress ProgressFunc) (*IndexResult, error) {
 	emit := func(p Progress) {
 		if progress != nil {
@@ -119,52 +165,83 @@ func (i *Indexer) IndexWithProgress(ctx context.Context, projectRoot string, pro
 	}
 
 	result := &IndexResult{ProjectRoot: absRoot, FilesScanned: len(files)}
+
+	// The set of on-disk files, built up front: pruneMissing needs it, and
+	// building it here keeps the worker goroutines off a shared map.
 	seen := make(map[string]bool, len(files))
+	for _, f := range files {
+		seen[f.RelPath] = true
+	}
 
 	emit(Progress{Phase: "index", FilesTotal: len(files)})
-	for idx, f := range files {
-		seen[f.RelPath] = true
-		emit(Progress{
-			Phase:          "index",
-			FilesTotal:     len(files),
-			FilesProcessed: idx,
-			CurrentFile:    f.RelPath,
+
+	// Run totals, written by every worker and read by the progress emitter
+	// and the final result. Atomics keep both sides race-free.
+	var filesChanged, filesSkipped, chunksWritten atomic.Int64
+
+	// Progress emitter. One goroutine owns every progress() call, so the
+	// callback never sees concurrent invocations and no lock is held across
+	// its I/O. Workers bump the atomics above plus a last-file pointer, then
+	// send a coalescing ping; the emitter reads current values on each ping.
+	// A full ping buffer is simply skipped — progress is advisory, and the
+	// atomics, not the ping count, carry the authoritative totals.
+	var lastFile atomic.Pointer[string]
+	ping := make(chan struct{}, 1)
+	emitterDone := make(chan struct{})
+	go func() {
+		defer close(emitterDone)
+		for range ping {
+			current := ""
+			if p := lastFile.Load(); p != nil {
+				current = *p
+			}
+			emit(Progress{
+				Phase:          "index",
+				FilesTotal:     len(files),
+				FilesProcessed: int(filesChanged.Load() + filesSkipped.Load()),
+				CurrentFile:    current,
+			})
+		}
+	}()
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(i.concurrency)
+	for _, f := range files {
+		if gctx.Err() != nil {
+			break // a worker already failed; stop enqueuing
+		}
+		g.Go(func() error {
+			changed, chunkCount, err := i.indexFile(gctx, absRoot, f)
+			if err != nil {
+				return err
+			}
+			if changed {
+				filesChanged.Add(1)
+				chunksWritten.Add(int64(chunkCount))
+			} else {
+				filesSkipped.Add(1)
+			}
+			rel := f.RelPath
+			lastFile.Store(&rel)
+			select {
+			case ping <- struct{}{}:
+			default:
+			}
+			return nil
 		})
+	}
+	indexErr := g.Wait()
 
-		content, err := os.ReadFile(f.AbsPath)
-		if err != nil {
-			return result, fmt.Errorf("indexer: read %s: %w", f.RelPath, err)
-		}
-		hash := sha256Hex(content)
+	// g.Wait has joined every worker, so no further ping sends can occur:
+	// closing is safe and drains the emitter to a stop.
+	close(ping)
+	<-emitterDone
 
-		var existing string
-		err = i.pool.QueryRow(ctx,
-			`SELECT sha256 FROM files WHERE project_root = $1 AND path = $2`,
-			absRoot, f.RelPath,
-		).Scan(&existing)
-		if err == nil && existing == hash {
-			result.FilesSkipped++
-			continue
-		}
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			return result, fmt.Errorf("indexer: lookup %s: %w", f.RelPath, err)
-		}
-
-		preamble, chunks, err := chunker.Split(f.Language, content)
-		if err != nil {
-			return result, fmt.Errorf("indexer: chunk %s: %w", f.RelPath, err)
-		}
-
-		embeddings, err := i.embedChunks(ctx, f.RelPath, preamble, chunks)
-		if err != nil {
-			return result, err
-		}
-
-		if err := i.writeFile(ctx, absRoot, f, hash, preamble, chunks, embeddings); err != nil {
-			return result, fmt.Errorf("indexer: write %s: %w", f.RelPath, err)
-		}
-		result.FilesChanged++
-		result.ChunksWritten += len(chunks)
+	result.FilesChanged = int(filesChanged.Load())
+	result.FilesSkipped = int(filesSkipped.Load())
+	result.ChunksWritten = int(chunksWritten.Load())
+	if indexErr != nil {
+		return result, indexErr
 	}
 
 	emit(Progress{Phase: "prune", FilesTotal: len(files), FilesProcessed: len(files)})
@@ -176,6 +253,46 @@ func (i *Indexer) IndexWithProgress(ctx context.Context, projectRoot string, pro
 
 	emit(Progress{Phase: "done", FilesTotal: len(files), FilesProcessed: len(files)})
 	return result, nil
+}
+
+// indexFile indexes one file: read it, hash it, and — when the content has
+// changed since the last run — chunk, embed, and persist it. changed is
+// false when the file was unchanged and skipped. It is safe to call
+// concurrently for distinct files; each file's rows are written in their own
+// transaction and never overlap another file's.
+func (i *Indexer) indexFile(ctx context.Context, projectRoot string, f walker.File) (changed bool, chunkCount int, err error) {
+	content, err := os.ReadFile(f.AbsPath)
+	if err != nil {
+		return false, 0, fmt.Errorf("indexer: read %s: %w", f.RelPath, err)
+	}
+	hash := sha256Hex(content)
+
+	var existing string
+	err = i.pool.QueryRow(ctx,
+		`SELECT sha256 FROM files WHERE project_root = $1 AND path = $2`,
+		projectRoot, f.RelPath,
+	).Scan(&existing)
+	if err == nil && existing == hash {
+		return false, 0, nil
+	}
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
+		return false, 0, fmt.Errorf("indexer: lookup %s: %w", f.RelPath, err)
+	}
+
+	preamble, chunks, err := chunker.Split(f.Language, content)
+	if err != nil {
+		return false, 0, fmt.Errorf("indexer: chunk %s: %w", f.RelPath, err)
+	}
+
+	embeddings, err := i.embedChunks(ctx, f.RelPath, preamble, chunks)
+	if err != nil {
+		return false, 0, err
+	}
+
+	if err := i.writeFile(ctx, projectRoot, f, hash, preamble, chunks, embeddings); err != nil {
+		return false, 0, fmt.Errorf("indexer: write %s: %w", f.RelPath, err)
+	}
+	return true, len(chunks), nil
 }
 
 // Search embeds the query and returns the top-k chunks for the given
