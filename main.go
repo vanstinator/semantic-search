@@ -52,7 +52,8 @@ type indexResult struct {
 type searchArgs struct {
 	ProjectRoot string `json:"project_root" jsonschema:"Absolute filesystem path to the codebase to search. Must be the same path you previously passed to index_codebase."`
 	Query       string `json:"query" jsonschema:"REQUIRED natural-language description of what the code does, phrased as a sentence or phrase about behavior or intent, e.g. 'where retry logic is applied to HTTP requests'. This is a semantic search, not grep: never pass bare identifiers, symbol names, file names, or keyword fragments — always describe the code the way you would explain it to another engineer."`
-	TopK        int    `json:"top_k,omitempty" jsonschema:"Maximum number of results to return. Optional; defaults to 5. Increase it for broad exploration, lower it when you want only the closest match."`
+	TopK        int    `json:"top_k,omitempty" jsonschema:"Page size — maximum number of results to return in a single call. Optional; defaults to 5. Keep this small (output is paginated to stay within tool-result size limits); use offset to fetch additional pages if needed."`
+	Offset      int    `json:"offset,omitempty" jsonschema:"Number of top-ranked results to skip before returning. Optional; defaults to 0. Use this to paginate: after a call with offset=0 returns top_k results and reports more are available, call again with offset=top_k to fetch the next page. Re-pass the same query."`
 }
 
 type searchHit struct {
@@ -69,11 +70,20 @@ type searchHit struct {
 type searchResult struct {
 	ProjectRoot string      `json:"project_root"`
 	Hits        []searchHit `json:"hits"`
+	Offset      int         `json:"offset"`
+	HasMore     bool        `json:"has_more"`
 }
 
 type server struct {
 	indexer *indexer.Indexer
 }
+
+// maxSearchResultBytes caps the formatted tool-output size so a single
+// response stays below Claude Code's tool-result truncation threshold.
+// Hits are dropped from the tail (lowest-ranked first) and the caller is
+// told to paginate; we keep at least one hit even if it exceeds the budget
+// so the model never gets an empty page when matches exist.
+const maxSearchResultBytes = 20 * 1024
 
 // textResult wraps s as the sole Content of a tool result. The handlers pair
 // it with a nil `any` structured value so the SDK emits no structuredContent
@@ -97,6 +107,9 @@ func formatIndexResult(r indexResult) string {
 
 func formatSearchResult(r searchResult) string {
 	if len(r.Hits) == 0 {
+		if r.Offset > 0 {
+			return fmt.Sprintf("No more results in %s past offset %d.", r.ProjectRoot, r.Offset)
+		}
 		return fmt.Sprintf("No results in %s.", r.ProjectRoot)
 	}
 	noun := "results"
@@ -104,7 +117,10 @@ func formatSearchResult(r searchResult) string {
 		noun = "result"
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%d %s in %s\n", len(r.Hits), noun, r.ProjectRoot)
+	rangeStart := r.Offset + 1
+	rangeEnd := r.Offset + len(r.Hits)
+	fmt.Fprintf(&b, "%d %s in %s (showing %d-%d)\n",
+		len(r.Hits), noun, r.ProjectRoot, rangeStart, rangeEnd)
 	for i, h := range r.Hits {
 		desc := h.Kind
 		if h.Symbol != "" {
@@ -114,11 +130,14 @@ func formatSearchResult(r searchResult) string {
 			desc = "  " + desc
 		}
 		fmt.Fprintf(&b, "\n%d. %s:%d-%d%s  score %.3f\n",
-			i+1, h.FilePath, h.StartLine, h.EndLine, desc, h.Score)
+			r.Offset+i+1, h.FilePath, h.StartLine, h.EndLine, desc, h.Score)
 		b.WriteString(h.Content)
 		if !strings.HasSuffix(h.Content, "\n") {
 			b.WriteByte('\n')
 		}
+	}
+	if r.HasMore {
+		fmt.Fprintf(&b, "\nMore results available. Re-run with offset=%d to fetch the next page.\n", rangeEnd)
 	}
 	return b.String()
 }
@@ -143,11 +162,32 @@ func (s *server) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, args 
 	if args.Query == "" {
 		return nil, nil, fmt.Errorf("query is required")
 	}
-	hits, err := s.indexer.Search(ctx, args.ProjectRoot, args.Query, args.TopK)
+	if args.Offset < 0 {
+		return nil, nil, fmt.Errorf("offset must be >= 0")
+	}
+	pageSize := args.TopK
+	if pageSize <= 0 {
+		pageSize = 5
+	}
+	// Ask the indexer for offset+pageSize so we can slice off the prefix
+	// the caller has already seen. The indexer ranks globally; slicing
+	// after the fact gives stable pagination as long as the query and
+	// index don't change between calls.
+	hits, err := s.indexer.Search(ctx, args.ProjectRoot, args.Query, args.Offset+pageSize+1)
 	if err != nil {
 		return nil, nil, err
 	}
-	out := searchResult{ProjectRoot: args.ProjectRoot, Hits: make([]searchHit, 0, len(hits))}
+	out := searchResult{ProjectRoot: args.ProjectRoot, Offset: args.Offset}
+	if args.Offset < len(hits) {
+		hits = hits[args.Offset:]
+	} else {
+		hits = nil
+	}
+	if len(hits) > pageSize {
+		out.HasMore = true
+		hits = hits[:pageSize]
+	}
+	out.Hits = make([]searchHit, 0, len(hits))
 	for _, h := range hits {
 		out.Hits = append(out.Hits, searchHit{
 			FilePath:  h.FilePath,
@@ -160,7 +200,13 @@ func (s *server) handleSearch(ctx context.Context, _ *mcp.CallToolRequest, args 
 			Content:   h.Content,
 		})
 	}
-	return textResult(formatSearchResult(out)), nil, nil
+	text := formatSearchResult(out)
+	for len(text) > maxSearchResultBytes && len(out.Hits) > 1 {
+		out.Hits = out.Hits[:len(out.Hits)-1]
+		out.HasMore = true
+		text = formatSearchResult(out)
+	}
+	return textResult(text), nil, nil
 }
 
 func (s *server) newMCPServer() *mcp.Server {
@@ -195,6 +241,10 @@ func (s *server) newMCPServer() *mcp.Server {
 			"queries produce poor results. Always phrase the query the way you would " +
 			"describe the code to another engineer. Each result " +
 			"includes its file path and line range; a higher `score` means a stronger match. " +
+			"Results are paginated: a single call returns up to `top_k` hits (default 5). " +
+			"If the response says more results are available and you need them, " +
+			"call again with the same `query` and `offset` set to the end of the previous " +
+			"page (e.g. offset=5 to fetch the next page). " +
 			"If results look incomplete or stale, re-run `index_codebase` and search again.",
 	}, s.handleSearch)
 
