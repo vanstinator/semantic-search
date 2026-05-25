@@ -23,6 +23,11 @@ type langSpec struct {
 	// preamble — the package/module clause and import declarations. Their text
 	// is concatenated and returned alongside the chunks rather than chunked.
 	preambleKinds map[string]bool
+	// version is bumped whenever this language's extractor or preamble logic
+	// changes in a way that should force previously-indexed files to be
+	// re-chunked. The indexer persists it on each file row and re-processes
+	// any file whose stored version is below the current value.
+	version int
 }
 
 // Preamble node kinds per grammar family — the package/module clause and
@@ -37,9 +42,20 @@ var codeLanguages = map[string]langSpec{
 	"go":         {language: tree_sitter.NewLanguage(tsgo.Language()), extract: extractGo, preambleKinds: goPreambleKinds},
 	"javascript": {language: tree_sitter.NewLanguage(tsjs.Language()), extract: extractJSLike, preambleKinds: jsPreambleKinds},
 	"jsx":        {language: tree_sitter.NewLanguage(tsjs.Language()), extract: extractJSLike, preambleKinds: jsPreambleKinds},
-	"typescript": {language: tree_sitter.NewLanguage(tsts.LanguageTypescript()), extract: extractTSLike, preambleKinds: jsPreambleKinds},
-	"tsx":        {language: tree_sitter.NewLanguage(tsts.LanguageTSX()), extract: extractTSLike, preambleKinds: jsPreambleKinds},
+	// version 1 (2026-05-25): extractTSLike learned export_statement,
+	// ambient_declaration, internal_module/module, function_signature.
+	"typescript": {language: tree_sitter.NewLanguage(tsts.LanguageTypescript()), extract: extractTSLike, preambleKinds: jsPreambleKinds, version: 1},
+	"tsx":        {language: tree_sitter.NewLanguage(tsts.LanguageTSX()), extract: extractTSLike, preambleKinds: jsPreambleKinds, version: 1},
 	"python":     {language: tree_sitter.NewLanguage(tspy.Language()), extract: extractPython, preambleKinds: pyPreambleKinds},
+}
+
+// LanguageVersion returns the current chunker version for a language. The
+// indexer persists this on each file row so a chunker change can force
+// previously-indexed files to be re-processed: bump a language's version in
+// codeLanguages above and the next index run will re-chunk every file in that
+// language. Languages without an AST grammar (or unknown languages) report 0.
+func LanguageVersion(language string) int {
+	return codeLanguages[language].version
 }
 
 func chunkAST(spec langSpec, content []byte) (string, []Chunk, error) {
@@ -248,6 +264,32 @@ func extractTSLike(n *tree_sitter.Node, content []byte) (string, string, bool) {
 		return "enum", nodeText(n.ChildByFieldName("name"), content), true
 	case "abstract_class_declaration":
 		return "class", nodeText(n.ChildByFieldName("name"), content), true
+	case "function_signature":
+		// `declare function foo(): void;` — a body-less function declaration.
+		return "function", nodeText(n.ChildByFieldName("name"), content), true
+	case "internal_module", "module":
+		// `namespace Foo {}` (internal_module) and `declare module 'x' {}`
+		// (module). Chunk the whole block under its name; we don't recurse
+		// into the body — nested members are best kept with the surrounding
+		// namespace context.
+		return "namespace", nodeText(n.ChildByFieldName("name"), content), true
+	case "ambient_declaration":
+		// `declare ...` wraps the real declaration (function_signature,
+		// class_declaration, lexical_declaration, module, ...). Recurse so
+		// each lands in the right bucket. Common in `.d.ts` files.
+		if c := n.NamedChild(0); c != nil {
+			return extractTSLike(c, content)
+		}
+		return "", "", false
+	case "export_statement":
+		// Intercept before extractJSLike — its export_statement case recurses
+		// into itself and would miss TS-only declarations like
+		// `export interface Foo {}`, `export type Bar = ...`, `export enum Baz {}`.
+		decl := n.ChildByFieldName("declaration")
+		if decl == nil {
+			return "", "", false
+		}
+		return extractTSLike(decl, content)
 	}
 	return extractJSLike(n, content)
 }

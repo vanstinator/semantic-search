@@ -266,13 +266,17 @@ func (i *Indexer) indexFile(ctx context.Context, projectRoot string, f walker.Fi
 		return false, 0, fmt.Errorf("indexer: read %s: %w", f.RelPath, err)
 	}
 	hash := sha256Hex(content)
+	chunkerVersion := chunker.LanguageVersion(f.Language)
 
-	var existing string
+	var (
+		existingHash    string
+		existingVersion int
+	)
 	err = i.pool.QueryRow(ctx,
-		`SELECT sha256 FROM files WHERE project_root = $1 AND path = $2`,
+		`SELECT sha256, chunker_version FROM files WHERE project_root = $1 AND path = $2`,
 		projectRoot, f.RelPath,
-	).Scan(&existing)
-	if err == nil && existing == hash {
+	).Scan(&existingHash, &existingVersion)
+	if err == nil && existingHash == hash && existingVersion == chunkerVersion {
 		return false, 0, nil
 	}
 	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
@@ -289,7 +293,7 @@ func (i *Indexer) indexFile(ctx context.Context, projectRoot string, f walker.Fi
 		return false, 0, err
 	}
 
-	if err := i.writeFile(ctx, projectRoot, f, hash, preamble, chunks, embeddings); err != nil {
+	if err := i.writeFile(ctx, projectRoot, f, hash, chunkerVersion, preamble, chunks, embeddings); err != nil {
 		return false, 0, fmt.Errorf("indexer: write %s: %w", f.RelPath, err)
 	}
 	return true, len(chunks), nil
@@ -422,18 +426,19 @@ func (i *Indexer) embedChunks(ctx context.Context, relPath, preamble string, chu
 }
 
 // writeFile upserts the file row and replaces its chunks atomically.
-func (i *Indexer) writeFile(ctx context.Context, projectRoot string, f walker.File, hash, fileContext string, chunks []chunker.Chunk, embeddings [][]float32) error {
+func (i *Indexer) writeFile(ctx context.Context, projectRoot string, f walker.File, hash string, chunkerVersion int, fileContext string, chunks []chunker.Chunk, embeddings [][]float32) error {
 	return pgx.BeginFunc(ctx, i.pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO files (project_root, path, sha256, language, byte_size, context, indexed_at)
-			VALUES ($1, $2, $3, $4, $5, $6, now())
+			INSERT INTO files (project_root, path, sha256, language, byte_size, context, chunker_version, indexed_at)
+			VALUES ($1, $2, $3, $4, $5, $6, $7, now())
 			ON CONFLICT (project_root, path) DO UPDATE
-				SET sha256     = EXCLUDED.sha256,
-				    language   = EXCLUDED.language,
-				    byte_size  = EXCLUDED.byte_size,
-				    context    = EXCLUDED.context,
-				    indexed_at = now()
-		`, projectRoot, f.RelPath, hash, f.Language, f.SizeBytes, fileContext); err != nil {
+				SET sha256          = EXCLUDED.sha256,
+				    language        = EXCLUDED.language,
+				    byte_size       = EXCLUDED.byte_size,
+				    context         = EXCLUDED.context,
+				    chunker_version = EXCLUDED.chunker_version,
+				    indexed_at      = now()
+		`, projectRoot, f.RelPath, hash, f.Language, f.SizeBytes, fileContext, chunkerVersion); err != nil {
 			return fmt.Errorf("upsert file: %w", err)
 		}
 
