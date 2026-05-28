@@ -98,16 +98,21 @@ type statusResponse struct {
 }
 
 func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
-	root := r.URL.Query().Get("project_root")
-	if root == "" {
+	rawRoot := r.URL.Query().Get("project_root")
+	if rawRoot == "" {
 		writeError(w, http.StatusBadRequest, "project_root is required")
+		return
+	}
+	root, err := indexer.CanonicalizeRoot(rawRoot)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 
 	resp := statusResponse{ProjectRoot: root}
 
 	var lastIndexed pgxText
-	err := h.pool.QueryRow(r.Context(),
+	err = h.pool.QueryRow(r.Context(),
 		`SELECT to_char(indexed_at, 'YYYY-MM-DD"T"HH24:MI:SSOF') FROM projects WHERE root = $1`,
 		root,
 	).Scan(&lastIndexed)
@@ -149,9 +154,18 @@ func (h *Handler) status(w http.ResponseWriter, r *http.Request) {
 // Server-Sent Events: a series of `progress` events, then one terminal
 // `result` or `error` event. The HTTP request stays open for the full run.
 func (h *Handler) sync(w http.ResponseWriter, r *http.Request) {
-	root := r.URL.Query().Get("project_root")
-	if root == "" {
+	rawRoot := r.URL.Query().Get("project_root")
+	if rawRoot == "" {
 		writeError(w, http.StatusBadRequest, "project_root is required")
+		return
+	}
+	// Canonicalize up front so the coordinator's in-flight slot is keyed by
+	// the same path the indexer will register: two callers requesting a sync
+	// for the same repo via different paths (subdir, worktree, /tmp checkout)
+	// must contend for one slot, not race past each other into a double walk.
+	root, err := indexer.CanonicalizeRoot(rawRoot)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	flusher, ok := w.(http.Flusher)

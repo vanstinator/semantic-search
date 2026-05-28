@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 
 	"github.com/jackc/pgx/v5"
@@ -146,7 +148,7 @@ func (i *Indexer) IndexWithProgress(ctx context.Context, projectRoot string, pro
 		}
 	}
 
-	absRoot, err := resolveRoot(projectRoot)
+	absRoot, err := CanonicalizeRoot(projectRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +309,7 @@ func (i *Indexer) Search(ctx context.Context, projectRoot, query string, topK in
 	if topK <= 0 {
 		topK = 5
 	}
-	absRoot, err := resolveRoot(projectRoot)
+	absRoot, err := CanonicalizeRoot(projectRoot)
 	if err != nil {
 		return nil, err
 	}
@@ -537,7 +539,21 @@ func formatChunkForModel(relPath, fileContext, kind, symbol, content string) str
 	return header + "\n\n" + body
 }
 
-func resolveRoot(p string) (string, error) {
+// CanonicalizeRoot resolves a caller-supplied project_root to a stable
+// canonical path. Subdirectories, symlinked paths, linked git worktrees, and
+// `/tmp/...` checkouts of the same repository all collapse onto a single
+// value — the main worktree's absolute, symlink-resolved path — so a project
+// is never indexed twice under different names by mis-aimed callers.
+//
+// For paths inside a git repository, the canonical root is the main worktree
+// (the first entry of `git worktree list --porcelain`, which is shared across
+// linked worktrees of the same repo). Submodules have their own worktree set,
+// so they canonicalize to themselves rather than the parent project.
+//
+// For non-git directories, the canonical form is filepath.Abs +
+// filepath.EvalSymlinks. Empty, non-existent, or non-directory inputs return
+// an error.
+func CanonicalizeRoot(p string) (string, error) {
 	if p == "" {
 		return "", errors.New("indexer: project_root is required")
 	}
@@ -545,14 +561,41 @@ func resolveRoot(p string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("indexer: resolve %s: %w", p, err)
 	}
-	info, err := os.Stat(abs)
+	resolved, err := filepath.EvalSymlinks(abs)
 	if err != nil {
-		return "", fmt.Errorf("indexer: stat %s: %w", abs, err)
+		return "", fmt.Errorf("indexer: resolve symlinks for %s: %w", abs, err)
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("indexer: stat %s: %w", resolved, err)
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("indexer: project_root is not a directory: %s", abs)
+		return "", fmt.Errorf("indexer: project_root is not a directory: %s", resolved)
 	}
-	return abs, nil
+
+	// `git worktree list --porcelain` always lists the main worktree first.
+	// Running it from inside a subdirectory, a linked worktree, or a submodule
+	// all yield the right answer because git resolves the enclosing repo on
+	// its own. A non-git directory makes the command fail; we fall back to
+	// the resolved abs path then.
+	out, err := exec.Command("git", "-C", resolved, "worktree", "list", "--porcelain").Output()
+	if err != nil {
+		return resolved, nil
+	}
+	for _, line := range strings.Split(string(out), "\n") {
+		rest, ok := strings.CutPrefix(line, "worktree ")
+		if !ok {
+			continue
+		}
+		wt := strings.TrimSpace(rest)
+		// Git emits absolute paths here, but evaluate symlinks for parity
+		// with the non-git path so equivalent inputs hash to the same key.
+		if r, err := filepath.EvalSymlinks(wt); err == nil {
+			return r, nil
+		}
+		return wt, nil
+	}
+	return resolved, nil
 }
 
 func sha256Hex(b []byte) string {
