@@ -6,7 +6,7 @@ This is a simple experiment and not really intended for widespread use or consum
 
 There's a quick and dirty (and optional) VSCode extension that surfaces the status of the current repository's index, and also allows one to query the index manually too. On a repo with ~1000 files the results have been quite good, and we're anecdotally seeing Claude Code complete tasks more quickly and with fewer tokens when it starts with a `code_search` for high level discovery before moving on to more targeted `grep` and `find` commands fed with the symbols discovered during the code search.
 
-The file parser sits on top of https://github.com/tree-sitter/go-tree-sitter with current support for `go`, `typescript/javascript`, and `python`. Tree-sitter [has support for many more languages](https://tree-sitter.github.io/tree-sitter/#language-bindings) and PRs for additional support are welcome!
+The file parser sits on top of https://github.com/tree-sitter/go-tree-sitter with current support for `go`, `typescript/javascript`, and `python`. Tree-sitter [has support for many more languages](https://tree-sitter.github.io/tree-sitter/#parsers) and PRs for additional support are welcome!
 
 The server process re-indexes existing projects every 5 minutes automatically. This keeps the index fresh and up-to-date during normal churn. You can of course manually trigger an index any time from the VSCode extension or from an agent too.
 
