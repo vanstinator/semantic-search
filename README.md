@@ -8,6 +8,8 @@ There's a quick and dirty (and optional) VSCode extension that surfaces the stat
 
 The file parser sits on top of https://github.com/tree-sitter/go-tree-sitter with current support for `go`, `typescript/javascript`, and `python`. Tree-sitter [has support for many more languages](https://tree-sitter.github.io/tree-sitter/#language-bindings) and PRs for additional support are welcome!
 
+The server process re-indexes existing projects every 5 minutes automatically. This keeps the index fresh and up-to-date during normal churn. You can of course manually trigger an index any time from the VSCode extension or from an agent too.
+
 ## 1. Clone
 
 ```sh
